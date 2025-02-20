@@ -1,0 +1,12 @@
+#!/bin/bash
+
+set -euo pipefail
+set -x
+
+SCRIPT_DIR=$(dirname "$0")
+
+GNOME_SESSION_PID=$(pgrep -u gdm -f gnome-session-binary)
+
+sudo install "--owner=${UID}" --mode=600 "/proc/${GNOME_SESSION_PID}/environ" /tmp/environ
+
+"${SCRIPT_DIR}/run-with-env" /tmp/environ "${SCRIPT_DIR}/test-dogtail"

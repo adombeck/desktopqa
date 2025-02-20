@@ -1,0 +1,299 @@
+#!/usr/bin/python3
+
+import fcntl
+import json
+import os
+import pwd
+import signal
+import subprocess
+import sys
+import systemd.daemon
+import textwrap
+import time
+import traceback
+import logging
+import dogtail.config
+dogtail.config.config.checkForA11y = False
+import dogtail.tree
+
+VIRTIO_SERIAL_DEV = "/dev/virtio-ports/com.ubuntu.DogtailService.0"
+
+
+def mk_switch_user_fn(user):
+    pwd_user = pwd.getpwnam(user)
+
+    def switch_user():
+        os.initgroups(user, pwd_user.pw_gid)
+        os.setgid(pwd_user.pw_gid)
+        os.setuid(pwd_user.pw_uid)
+
+    return switch_user
+
+
+class Status:
+    SUCCESS = "success"
+    ERROR = "error"
+
+
+class Response:
+    def __init__(self, status, exception=None, out_str="", err_str=""):
+        self.status = status
+        self.exception = exception
+        self.out_str = out_str
+        self.err_str = err_str
+
+    def to_json(self):
+        return json.dumps(
+            {
+                "status": self.status,
+                "exception": self.exception,
+                "stdout": self.out_str,
+                "stderr": self.err_str,
+            }
+        )
+
+
+# Dogtail does not seem to support the root user interacting with
+# other users' applications, so let's wrap around an interactive
+# Python shell started as a subprocess.
+class DogtailSession:
+    def __init__(self, user=None):
+        logging.info("Starting new Python session")
+        interactive_shell_code = "import sys; import code; sys.ps1 = ''; sys.ps2 = ''; code.interact(banner='')"
+        if not user:
+            user = pwd.getpwuid(os.getuid()).pw_name
+
+        uid = pwd.getpwnam(user).pw_uid
+
+        env = os.environ.copy()
+        env["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{uid}/at-spi/bus"
+
+        # If WAYLAND_DISPLAY is set, Dogtail breaks for non-amnesia
+        # users. It is not needed for Dogtail even when run as
+        # amnesia, so we can just unset it as long as this class is
+        # used solely for Dogtail.
+        if "WAYLAND_DISPLAY" in env:
+            del env["WAYLAND_DISPLAY"]
+
+        cwd = env.get("HOME", "/")
+        self.process = subprocess.Popen(
+            ["python3", "-u", "-c", interactive_shell_code],  # noqa: S607
+            bufsize=0,
+            shell=False,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=cwd,
+            preexec_fn=mk_switch_user_fn(user),  # noqa: PLW1509
+        )
+        init_code = """
+            import io
+            import json
+            import sys
+            orig_stdout = sys.stdout
+            orig_stderr = sys.stderr
+            
+            import dogtail.config
+            dogtail.config.config.checkForA11y = False
+            import dogtail.tree
+            """.replace("            ", "").lstrip()
+        self.process.stdin.write(init_code)
+        self.process.stdin.flush()
+
+    def execute(self, code) -> Response:
+        logging.debug(f"Executing Python code:\n{code}")
+
+        # This wrapping ensures that we can run almost any reasonable
+        # code and capture what it does.
+        wrapper = """
+            fake_stdout = io.StringIO()
+            fake_stderr = io.StringIO()
+            sys.stdout = fake_stdout
+            sys.stderr = fake_stderr
+            exc_str = None
+            try:
+            {code}
+            except Exception as e:
+                exc_str = '%s: %s' % (type(e).__name__, str(e))
+            # This newline is needed to end the `try` statement.
+
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+            out_str = fake_stdout.getvalue()
+            err_str = fake_stderr.getvalue()
+            fake_stdout.close()
+            fake_stderr.close()
+            print(json.dumps([exc_str, out_str, err_str]))
+            """.replace("            ", "").lstrip()
+        indented_code = textwrap.indent(code, prefix=" " * 4)
+        wrapped_code = wrapper.format(code=indented_code)
+        self.process.stdin.write(wrapped_code)
+        self.process.stdin.flush()
+
+        if self.process.poll() is not None:
+            exc_str = (
+                f"Python process exited unexpectedly with {self.process.returncode}"
+            )
+            out_str = self.process.stdout.read()
+            err_str = self.process.stderr.read()
+            return Response(Status.ERROR, exc_str, out_str, err_str)
+
+        return_str = self.process.stdout.readline().strip()
+        try:
+            exc_str, out_str, err_str = json.loads(return_str)
+            return Response(Status.SUCCESS, exc_str, out_str, err_str)
+        except Exception as e:
+            time.sleep(1)
+            if self.process.poll() is not None:
+                exc_str = (
+                    f"Python process exited unexpectedly with {self.process.returncode}"
+                )
+                out_str = self.process.stdout.read()
+                err_str = self.process.stderr.read()
+                return Response(Status.ERROR, exc_str, out_str, err_str)
+
+            exc_str = f"{type(e).__name__}: {e!s}"
+            return Response(Status.ERROR, exc_str)
+
+    def get_field(self, field) -> str:
+        return self.execute(f"print(node.{field})")
+
+    def set_field(self, field, value):
+        return self.execute(f"node.{field} = {value}")
+
+    def actions(self) -> list[str]:
+        return self.get_field("actions").split(", ")
+
+    def selected(self):
+        return self.get_field("selected")
+
+    def text(self):
+        return self.get_field("text")
+
+    def set_text(self, value):
+        return self.set_field("text", value)
+
+    def name(self) -> str:
+        return self.get_field("name")
+
+    def showing(self) -> bool:
+        return self.get_field("showing") == "True"
+
+    def call_tree_method(self, method, *args, **kwargs):
+        code = f"node = node.{method}(*{args}, **{kwargs})"
+        return self.execute(code)
+
+    def child(self, *args, **kwargs):
+        return self.call_tree_method("child", *args, **kwargs)
+
+    def button(self, *args, **kwargs):
+        return self.call_tree_method("button", *args, **kwargs)
+
+    def menu(self, *args, **kwargs):
+        return self.call_tree_method("menu", *args, **kwargs)
+
+
+class DogtailApplication:
+    def __init__(self, session: DogtailSession, name: str):
+        self.session = session
+        self.name = name
+        self.varname = name.replace("-", "_")
+
+    @classmethod
+    def find(cls, session: DogtailSession, name: str) -> Response:
+        app = cls(session, name)
+        return app.session.execute(f"{app.varname} = dogtail.tree.root.application('{name}')")
+
+
+def dispatch_request(user: str, method: str, code: str) -> Response:
+    session = DogtailSession(user)
+    if method == "application":
+        name = code
+        return DogtailApplication.find(session, name)
+    if method == "child"
+
+
+
+def main():
+    logging.basicConfig(level=logging.DEBUG)
+    sessions = dict()
+    fd = os.open(VIRTIO_SERIAL_DEV, os.O_RDWR)
+    port = open(fd, "wb+", buffering=0)
+    # In order to avoid busy-waiting when polling the above character
+    # device for new data sent from clients, we borrow the approach used
+    # by python-negotiator (https://github.com/xolox/python-negotiator):
+    # We add O_ASYNC so a SIGIO signal is sent to us whenever data is
+    # ready to be read from the device.
+    # But first we must override the signal handler for SIGIO to do
+    # nothing (below we'll wait for it with signal.sigtimedwait())
+    # since the default behavior is to terminate the process.
+    signal.signal(signal.SIGIO, lambda *args: None)
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_ASYNC)
+    fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid())
+
+    systemd.daemon.notify("READY=1")
+    systemd.daemon.notify("STATUS=Processing requests...\n")
+
+    while True:
+        # We can avoid an unnecessary delay of up to one second during the
+        # first iteration of this loop; if a client sends a request
+        # before we run SETOWN above, the expected signal never
+        # reaches us, and we enter the loop and pass through the
+        # conditional doomed to a full second of mournful waiting
+        # for this lost signal. :_( By trying to read before we do a
+        # timed wait for the signal, this delay is avoided.
+        line = port.readline().decode("utf-8")
+        if line == "":
+            # In case the SIGIO gets lost for whatever reason
+            # (e.g. the one mentioned above), let's always poll at
+            # least once every second.
+            try:
+                signal.sigtimedwait([signal.SIGIO], 1)
+            except InterruptedError:
+                # Thrown if any other signal is received.
+                pass
+            continue
+        try:
+            user, method = json.loads(line)
+
+            # Start a new session if there is none for this user
+            if user not in sessions or sessions[user].process.poll() is not None:
+                sessions[user] = DogtailSession(user)
+
+            session = sessions[user]
+
+            logging.info(f"Executing Python as {user}:\n{code}")
+            exc, out_str, err_str = session.execute(code)
+
+
+            ret = json.dumps(["success", exc, out_str, err_str])
+            logging.info(f"Result: {ret}")
+            response = (ret + "\n").encode("utf-8")
+            # We can only write 2**15 bytes at a time to the virtio channel
+            # (seems to only affect the guest -> host direction).
+            chunk_size = 2**15
+            chunks = (
+                response[0 + i : chunk_size + i]
+                for i in range(0, len(response), chunk_size)
+            )
+            for chunk in chunks:
+                port.write(chunk)
+            port.flush()
+        except Exception as e:
+            logging.info("Error caught while processing line:")
+            logging.info("    " + line)
+            logging.info("The error was:")
+            traceback.print_exc(file=sys.stderr)
+            logging.info("-----")
+            sys.stderr.flush()
+            exc_str = f"{type(e).__name__}: {e!s}"
+            port.write(json.dumps(["error", exc_str]).encode("utf-8") + b"\n")
+            port.flush()
+            continue
+
+
+if __name__ == "__main__":
+    main()

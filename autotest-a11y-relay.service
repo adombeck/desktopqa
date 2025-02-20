@@ -1,0 +1,12 @@
+[Unit]
+Description=Relay GDM's accessibility bus for autotest
+After=network.target
+RequiresMountsFor=/run/user/120/at-spi
+
+[Service]
+ExecStart=/usr/bin/socat UNIX-LISTEN:/run/autotest/at-spi/bus,fork UNIX-CONNECT:/run/user/120/at-spi/bus
+Restart=always
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

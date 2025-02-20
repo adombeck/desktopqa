@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+
+import dogtail.tree
+
+# List all applications
+for app in dogtail.tree.root.applications():
+    print(app.name)
