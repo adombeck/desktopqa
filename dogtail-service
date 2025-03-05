@@ -9,9 +9,9 @@ import dogtail.tree
 
 # VIRTIO_SERIAL_DEV = "/dev/virtio-ports/com.ubuntu.DogtailService.0"
 
-SOCKET = f"/run/desktopqa/{os.getuid()}/dogtail.socket"
+SOCKET = f"/run/desktopqa/{os.geteuid()}/dogtail.socket"
 
-os.environ["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/at-spi/bus"
+os.environ["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.geteuid()}/at-spi/bus"
 
 # If WAYLAND_DISPLAY is set, Dogtail breaks for non-amnesia
 # users. It is not needed for Dogtail even when run as
@@ -19,6 +19,7 @@ os.environ["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/at-spi/bu
 # used solely for Dogtail.
 os.unsetenv("WAYLAND_DISPLAY")
 
+nodes = dict()
 
 class Request:
     def __init__(self, method: str, parameters: dict):
@@ -30,7 +31,7 @@ class Request:
 
 
 class Response:
-    def __init__(self, result: str, node_id: str):
+    def __init__(self, result: str, node_id: int|None):
         self.result = result
         self.node_id = node_id
 
@@ -38,15 +39,9 @@ class Response:
         return json.dumps(self.__dict__)
 
 class DogtailApplication:
-    def __init__(self, session: DogtailSession, name: str):
-        self.session = session
+    def __init__(self, name: str):
         self.name = name
-        self.varname = name.replace("-", "_")
-
-    @classmethod
-    def find(cls, session: DogtailSession, name: str) -> Response:
-        app = cls(session, name)
-        return app.session.execute(f"{app.varname} = dogtail.tree.root.application('{name}')")
+        self.node = dogtail.tree.root.application(name)
 
     def get_field(self, field) -> str:
         return self.execute(f"print(node.{field})")
@@ -87,9 +82,15 @@ class DogtailApplication:
 
 
 def dispatch_request(req: Request) -> Response:
-    session = DogtailSession()
-    response = session.execute(req.code)
-    return Response(result=response, node_id=session.root.id)
+    if req.method == "FindApplication":
+        try:
+            node_id = len(nodes)
+            nodes[node_id] = DogtailApplication(**req.parameters)
+            return Response("OK", node_id)
+        except Exception as e:
+            return Response(str(e), None)
+    else:
+        raise ValueError(f"Unknown method: {req.method}")
 
 
 def handle_connection(conn: socket.socket):

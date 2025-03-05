@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import logging
+
+import gi
+print(gi.__version__)
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio
+
+from accessible.accessible import application_root, application_roots, Accessible
+
+logging.basicConfig(level=logging.DEBUG)
+
+# Read the custom D-Bus address from the environment
+DBUS_ADDRESS = os.getenv("AT_SPI_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/at-spi/bus")
+
+logging.info("Connecting to bus %s", DBUS_ADDRESS)
+connection = Gio.DBusConnection.new_for_address_sync(
+    address=DBUS_ADDRESS,
+    flags=Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+    Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+    # Gio.DBusConnectionFlags.CROSS_NAMESPACE,
+    observer=None,
+    cancellable=None
+)
+
+def print_tree(accessible: Accessible, indent=0, showing_only=False, skip_panels=True):
+    """Recursively print the accessibility tree."""
+    skip_panels = False
+    role = accessible.get_role_name()
+    description = accessible.get_description()
+    help_text = accessible.get_help_text()
+    states = accessible.get_states()
+    action_names = []
+    for action in accessible.get_actions():
+        action_name = action.get_name()
+        action_names.append(action_name)
+
+    # Skip panels
+    if not (skip_panels and role == "panel") and (not showing_only or "showing" in states):
+        print_node(accessible.path, accessible.name, role, description, help_text, action_names, states, indent)
+
+    for child in accessible.get_children():
+        print_tree(child, indent + 1, showing_only, skip_panels)
+
+
+def print_node(path: str, name: str, role: str, description: str, help_text: str, actions, states, indent=0):
+    name = name or "<unnamed>"
+    role = role or "<unknown role>"
+
+    indent_str = "  " * indent
+    s = f"{indent_str}- {name} ({path.removeprefix("/org/a11y/atspi/accessible/")}) ({role})"
+    if description:
+        s += f" - {description}"
+    if help_text:
+        s += f" - {help_text}"
+    if states:
+        s += f" [{', '.join(states)}]"
+    if actions:
+        s += f" [{', '.join(actions)}]"
+    print(s)
+
+
+def main():
+    arg_parser = argparse.ArgumentParser()
+    arg_parser.add_argument("--app-name", help="Name of the application to explore")
+    arg_parser.add_argument("--path", help="Path of the accessible object to explore")
+    arg_parser.add_argument("--showing-only", action="store_true", help="Only show objects that are currently showing")
+    args = arg_parser.parse_args()
+
+    if args.app_name:
+        root = application_root(connection, args.app_name)
+        if not root:
+            print(f"Application '{args.app_name}' not found.")
+            exit(1)
+    else:
+        roots = [r for r in application_roots() if r.name]
+        if not roots:
+            print("No accessible applications found.")
+            exit(1)
+        print("\nSelect an application root to explore:")
+        for i, r in enumerate(roots):
+            print(f"{i + 1}: {r.name}")
+
+        selection = int(input("\nEnter selection: ")) - 1
+        root = roots[selection]
+
+    print(f"\nExploring accessibility tree for: {root.name}\n")
+
+    if args.path:
+        root = Accessible(connection, root.bus_name, f"/org/a11y/atspi/accessible/{args.path}")
+
+    print_tree(root, showing_only=args.showing_only)
+
+
+if __name__ == "__main__":
+    main()
