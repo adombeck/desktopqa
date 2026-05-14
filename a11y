@@ -30,8 +30,8 @@ def print_tree(accessible: Accessible, indent=0, showing_only=False, skip_panels
     """Recursively print the accessibility tree."""
     skip_panels = False
     role = accessible.get_role_name()
-    description = accessible.get_description()
-    help_text = accessible.get_help_text()
+    description = accessible.description
+    help_text = accessible.help_text
     states = accessible.get_states()
     action_names = []
     for action in accessible.get_actions():
@@ -76,7 +76,7 @@ def main():
             print(f"Application '{args.app_name}' not found.")
             exit(1)
     else:
-        roots = [r for r in application_roots() if r.name]
+        roots = [r for r in application_roots(connection) if r.name]
         if not roots:
             print("No accessible applications found.")
             exit(1)
@@ -87,7 +87,7 @@ def main():
         selection = int(input("\nEnter selection: ")) - 1
         root = roots[selection]
 
-    print(f"\nExploring accessibility tree for: {root.name}\n")
+    print(f"\nExploring accessibility tree for: {root.name} ({root.bus_name})\n")
 
     if args.path:
         root = Accessible(connection, root.bus_name, f"/org/a11y/atspi/accessible/{args.path}")

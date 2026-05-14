@@ -1,4 +1,7 @@
 import logging
+from typing import Optional
+
+from . import util
 
 import gi
 gi.require_version("Atspi", "2.0")
@@ -15,7 +18,7 @@ def bus_names(connection: Gio.DBusConnection):
         object_path="/org/freedesktop/DBus",
         interface_name="org.freedesktop.DBus",
         cancellable=None
-    )
+    ) # type: Gio.DBusProxy
 
     names = proxy.call_sync(
         "ListNames", None, Gio.DBusCallFlags.NONE, -1, None
@@ -38,7 +41,7 @@ class Accessible:
             object_path=path,
             interface_name="org.a11y.atspi.Accessible",
             cancellable=None
-        )  # type: Gio.DBusProxy
+        )  # type: Gio.DBusProxy | None
 
         try:
             self.interfaces = self._proxy.call_sync(
@@ -67,10 +70,57 @@ class Accessible:
         else:
             self._actions_proxy = None
 
+        if "org.a11y.atspi.Text" in self.interfaces:
+            self._text_proxy = Gio.DBusProxy.new_sync(
+                connection=connection,
+                flags=Gio.DBusProxyFlags.NONE,
+                info=None,
+                name=bus_name,
+                object_path=path,
+                interface_name="org.a11y.atspi.Text",
+                cancellable=None
+            ) # type: Gio.DBusProxy | None
+        else:
+            self._text_proxy = None
+
+        if "org.a11y.atspi.EditableText" in self.interfaces:
+            self._editable_text_proxy = Gio.DBusProxy.new_sync(
+                connection=connection,
+                flags=Gio.DBusProxyFlags.NONE,
+                info=None,
+                name=bus_name,
+                object_path=path,
+                interface_name="org.a11y.atspi.EditableText",
+                cancellable=None
+            ) # type: Gio.DBusProxy | None
+        else:
+            self._editable_text_proxy = None
+
+        if "org.a11y.atspi.Component" in self.interfaces:
+            self._component_proxy = Gio.DBusProxy.new_sync(
+                connection=connection,
+                flags=Gio.DBusProxyFlags.NONE,
+                info=None,
+                name=bus_name,
+                object_path=path,
+                interface_name="org.a11y.atspi.Component",
+                cancellable=None
+            ) # type: Gio.DBusProxy | None
+        else:
+            self._component_proxy = None
+
         _name = self._proxy.get_cached_property("Name")
         self.name = _name.unpack() if _name is not None else None
         _description = self._proxy.get_cached_property("Description")
         self.description = _description.unpack() if _description is not None else None
+        _help_text = self._proxy.get_cached_property("HelpText")
+        self.help_text = _help_text.unpack() if _help_text is not None else None
+
+    def __str__(self):
+        return f"(name={self.name!r}, role_name={self.get_role_name()!r}, description={self.description!r}, labels={self.get_labels()!r}, role_name={self.get_role_name()!r}, states={self.get_states()!r}, bus_name={self.bus_name!r}, path={self.path!r})"
+
+    def __repr__(self):
+        return str(self)
 
     def get_children(self) -> list["Accessible"]:
         children = list()
@@ -83,11 +133,19 @@ class Accessible:
     def get_role_name(self) -> str:
         return self._proxy.call_sync("GetRoleName", None, Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
 
-    def get_description(self) -> str:
-        return self._proxy.get_cached_property("Description").unpack()
+    def get_labels(self) -> list["Accessible"]:
+        relation_set = self._proxy.call_sync(
+            method_name="GetRelationSet",
+            parameters=None,
+            flags=Gio.DBusCallFlags.NONE,
+            timeout_msec=-1,
+            cancellable=None
+        ).unpack()[0]
 
-    def get_help_text(self) -> str:
-        return self._proxy.get_cached_property("HelpText").unpack()
+        for (relation_type, targets) in relation_set:
+            if relation_type == Atspi.RelationType.LABELLED_BY:
+                return [Accessible(self._connection, bus_name, path) for bus_name, path in targets]
+        return []
 
     def get_actions(self) -> list["Action"]:
         if self._actions_proxy is None:
@@ -97,8 +155,13 @@ class Accessible:
         return [Action(self._connection, self.bus_name, self.path, i) for i in range(num_actions)]
 
     def get_states(self) -> list[str]:
-        # Get states
-        state = self._proxy.call_sync("GetState", None, Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+        state = self._proxy.call_sync(
+            method_name="GetState",
+            parameters=None,
+            flags=Gio.DBusCallFlags.NONE,
+            timeout_msec=-1,
+            cancellable=None
+        ).unpack()[0]
         # GetState returns an array but it seems like only the first element is ever non-zero
         state = state[0]
 
@@ -113,6 +176,144 @@ class Accessible:
             state_names.append(s)
 
         return state_names
+
+    def get_focused(self) -> bool:
+        return "focused" in self.get_states()
+
+    def get_parent(self) -> Optional["Accessible"]:
+        bus_name, path = self._proxy.get_cached_property("Parent").unpack()
+        if path is None:
+            return None
+        return Accessible(self._connection, bus_name, path)
+
+    def find_child(
+            self,
+            name: str = None,
+            role_name: str = None,
+            description: str = None,
+            label: str = None,
+            editable: bool = None,
+            focused: bool = None,
+            retry: bool = False,
+            retry_timeout: float = 5,
+            retry_interval: float = 0.2
+    ) -> "Accessible":
+        """
+        Recursively searches for a child matching the given criteria.
+        Returns the first match found or None if no match is found.
+        """
+        query_description = f"(name={name!r}, description={description!r}, label={label!r}, role_name={role_name!r}, editable={editable!r}, focused={focused!r})"
+
+        def find_child_no_retry():
+            result = self._find_child_recursive(name, role_name, description, label, editable, focused)
+            if not result:
+                raise SearchError(f"Could not find child with {query_description}")
+            return result
+
+        if not retry:
+            return find_child_no_retry()
+
+        def try_find_child():
+            try:
+                return find_child_no_retry()
+            except SearchError as e:
+                raise util.RetriableError(e)
+        return util.retry(try_find_child, retry_timeout, retry_interval, f"Could not find child with {query_description}")
+
+    def _find_child_recursive(
+            self,
+            name: str = None,
+            role_name: str = None,
+            description: str = None,
+            label: str = None,
+            editable: bool = None,
+            focused: bool = None,
+    ) -> Optional["Accessible"]:
+        """
+        Recursively searches for a child matching the given criteria.
+        Returns the first match found or None if no match is found.
+        """
+        query_description = f"(name={name!r}, description={description!r}, label={label!r}, role_name={role_name!r}, editable={editable!r}, focused={focused!r})"
+
+        if editable is not None or focused is not None:
+            states = self.get_states()
+        else:
+            states = []
+
+        logging.debug(f"XXX: Checking if query {query_description} matches {self}")
+
+        if ((name is None or self.name == name) and
+            (role_name is None or self.get_role_name() == role_name) and
+            (description is None or self.description == description) and
+            (label is None or any(label == l.name for l in self.get_labels())) and
+            (editable is None or "editable" in states) and
+            (focused is None or "focused" in states)):
+            logging.debug(f"XXX: Found child with {query_description}: {self}")
+            return self
+
+        for child in self.get_children():
+            result = child._find_child_recursive(name, role_name, description, label, editable, focused)
+            if result:
+                return result
+
+        return None
+
+
+    def grab_focus(self):
+        success = self._component_proxy.call_sync(
+            method_name="GrabFocus",
+            parameters=None,
+            flags=Gio.DBusCallFlags.NONE,
+            timeout_msec=-1,
+            cancellable=None
+        )
+        if not success:
+            raise Exception(f"Could not grab focus for {self}")
+
+
+    def click(self):
+        self.do_action_named("click")
+
+    def activate(self):
+        self.do_action_named("activate")
+
+    def do_action_named(self, name: str):
+        actions = self.get_actions()
+        for action in actions:
+            if action.get_name() == name:
+                action.do()
+                return
+        raise Exception(f"Could not find action '{name}' for {self}")
+
+    def get_character_count(self) -> int:
+        return self._text_proxy.get_cached_property("CharacterCount").unpack()
+
+    def set_text(self, text: str):
+        success = self._editable_text_proxy.call_sync(
+            method_name="SetTextContents",
+            parameters=GLib.Variant("(s)", (text,)),
+            flags=Gio.DBusCallFlags.NONE,
+            timeout_msec=-1,
+            cancellable=None
+        )
+        if not success:
+            raise Exception(f"Could not set text '{text}' for {self}")
+
+    def get_text(self, start_offset: int = None, end_offset: int = None) -> str:
+        if start_offset is None:
+            start_offset = 0
+        if end_offset is None:
+            end_offset = self.get_character_count()
+
+        logging.debug(f"XXX: Getting text from {start_offset} to {end_offset} for {self}")
+
+        return self._text_proxy.call_sync(
+            method_name="GetText",
+            parameters=GLib.Variant("(ii)", (start_offset, end_offset)),
+            flags=Gio.DBusCallFlags.NONE,
+            timeout_msec=-1,
+            cancellable=None
+        ).unpack()[0]
 
 
 class Action:
@@ -132,6 +333,9 @@ class Action:
             cancellable=None
         )
 
+    def __str__(self):
+        return f"(name={self.get_name()}, bus_name={self.bus_name}, path={self.path}, index={self.index})"
+
     def get_name(self) -> str:
         return self._proxy.call_sync(
             "GetName",
@@ -139,7 +343,7 @@ class Action:
             Gio.DBusCallFlags.NONE,
             -1,
             None
-        ).unpack()[0].upper()
+        ).unpack()[0]
 
     def do(self):
         self._proxy.call_sync(
@@ -155,7 +359,7 @@ class Root(Accessible):
         super().__init__(connection, bus_name, "/org/a11y/atspi/accessible/root")
 
 
-def application_root(connection: Gio.DBusConnection, name: str) -> Root|None:
+def application_root(connection: Gio.DBusConnection, name: str) -> Root:
     for bus_name in bus_names(connection):
         if not bus_name.startswith(":"):
             # Ignore well-known names, they are not applications
@@ -170,6 +374,7 @@ def application_root(connection: Gio.DBusConnection, name: str) -> Root|None:
                 # so it's not an application root
                 continue
             raise
+    raise SearchError(f"Could not find application root with name '{name}'")
 
 def application_roots(connection: Gio.DBusConnection) -> list[Root]:
     roots = list()
@@ -187,3 +392,7 @@ def application_roots(connection: Gio.DBusConnection) -> list[Root]:
                 continue
             raise
     return roots
+
+
+class SearchError(Exception):
+    pass
